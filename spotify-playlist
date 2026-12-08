@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Edit Spotify playlists through the official Web API."""
+
+import argparse
+import base64
+from contextlib import contextmanager
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+API = "https://api.spotify.com/v1"
+ACCOUNTS = "https://accounts.spotify.com"
+CALLBACK = "http://127.0.0.1:18765/callback"
+SCOPES = (
+    "playlist-read-private playlist-read-collaborative "
+    "playlist-modify-private playlist-modify-public"
+)
+CACHE = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "spotify-playlist"
+TOKEN = CACHE / "token.json"
+
+
+class SpotifyError(Exception):
+    pass
+
+
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def request(method, url, *, form=None, body=None, token=None):
+    headers = {"Accept": "application/json"}
+    data = None
+    if form is not None:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        data = urlencode(form).encode()
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode()
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    mutation = token is not None and method != "GET"
+    uncertain = " Check the playlist before retrying; Spotify may have applied the edit."
+    try:
+        with build_opener(NoRedirects()).open(
+            Request(url, data, headers, method=method), timeout=20
+        ) as response:
+            payload = response.read()
+            return json.loads(payload) if payload else None
+    except HTTPError as error:
+        if error.code == 429:
+            delay = error.headers.get("Retry-After", "")
+            hint = f" Retry in {delay} seconds." if delay.isdecimal() else ""
+        elif mutation and error.code >= 500:
+            hint = uncertain
+        elif error.code == 401 and token:
+            hint = " Run the login command again."
+        else:
+            hint = ""
+        raise SpotifyError(f"Spotify returned HTTP {error.code}.{hint}") from None
+    except (URLError, OSError, ValueError):
+        raise SpotifyError("Could not read Spotify's response." + (uncertain if mutation else "")) from None
+
+
+@contextmanager
+def cache_lock():
+    CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (CACHE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def save_token(client_id, response, refresh_token=None):
+    record = {
+        "client_id": client_id,
+        "access_token": response["access_token"],
+        "refresh_token": response.get("refresh_token") or refresh_token,
+        "expires_at": time.time() + response["expires_in"],
+    }
+    if not record["refresh_token"]:
+        raise SpotifyError("Spotify did not issue a refresh token.")
+    with tempfile.NamedTemporaryFile(mode="w", dir=CACHE, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            json.dump(record, file)
+            file.close()
+            temporary.replace(TOKEN)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return record["access_token"]
+
+
+def login(client_id):
+    verifier = secrets.token_urlsafe(48)
+    state = secrets.token_urlsafe(32)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+    parameters = urlencode({
+        "client_id": client_id, "response_type": "code", "redirect_uri": CALLBACK,
+        "scope": SCOPES, "state": state, "code_challenge_method": "S256",
+        "code_challenge": challenge.rstrip(b"=").decode(),
+    })
+    print(f"Open this URL in your browser and approve access:\n{ACCOUNTS}/authorize?{parameters}", file=sys.stderr)
+    print("The loopback page normally fails to load. Copy its full URL from the address bar.", file=sys.stderr)
+    if not sys.stdin.isatty():
+        raise SpotifyError("Run login in an interactive terminal.")
+    redirect = urlsplit(getpass.getpass("Paste the redirected URL: ").strip())
+    query = parse_qs(redirect.query)
+    if (redirect._replace(query="", fragment="").geturl() != CALLBACK
+            or redirect.fragment or query.get("state") != [state]):
+        raise SpotifyError("The callback URL or OAuth state did not match.")
+    if "error" in query:
+        raise SpotifyError("Spotify authorization was declined.")
+    codes = query.get("code", [])
+    if len(codes) != 1:
+        raise SpotifyError("The callback URL is missing a single authorization code.")
+    with cache_lock():
+        response = request("POST", ACCOUNTS + "/api/token", form={
+            "grant_type": "authorization_code", "client_id": client_id,
+            "redirect_uri": CALLBACK, "code_verifier": verifier, "code": codes[0],
+        })
+        if not set(SCOPES.split()).issubset(response.get("scope", "").split()):
+            raise SpotifyError("Spotify did not grant all four playlist permissions.")
+        save_token(client_id, response)
+    return {"authorized": True}
+
+
+def access_token():
+    with cache_lock():
+        try:
+            record = json.loads(TOKEN.read_text())
+        except FileNotFoundError:
+            raise SpotifyError("Run spotify-playlist login CLIENT_ID first.") from None
+        if record["expires_at"] > time.time() + 60:
+            return record["access_token"]
+        response = request("POST", ACCOUNTS + "/api/token", form={
+            "grant_type": "refresh_token", "client_id": record["client_id"],
+            "refresh_token": record["refresh_token"],
+        })
+        return save_token(record["client_id"], response, record["refresh_token"])
+
+
+def reference(value, kinds):
+    if value.startswith("https://open.spotify.com/"):
+        parts = urlsplit(value).path.strip("/").split("/")
+        if parts[0].startswith("intl-"):
+            parts = parts[1:]
+    elif value.startswith("spotify:"):
+        parts = value.split(":")[1:]
+    else:
+        parts = [kinds[0], value]
+    if len(parts) != 2 or parts[0] not in kinds or not re.fullmatch(r"[A-Za-z0-9]{22}", parts[1]):
+        raise argparse.ArgumentTypeError(f"expected a Spotify {' or '.join(kinds)} ID, URI, or link")
+    return parts
+
+
+def playlist_id(value):
+    return reference(value, ("playlist",))[1]
+
+
+def item_uri(value):
+    kind, item_id = reference(value, ("track", "episode"))
+    return f"spotify:{kind}:{item_id}"
+
+
+def nonnegative(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("expected a nonnegative number")
+    return number
+
+
+def pages(path, token):
+    offset = 0
+    while True:
+        query = urlencode({"limit": 50, "offset": offset})
+        page = request("GET", f"{API}{path}?{query}", token=token)
+        items = page["items"]
+        yield from items
+        if not page.get("next"):
+            return
+        if not items:
+            raise SpotifyError("Spotify returned an empty page with a next page.")
+        offset += len(items)
+
+
+def describe(item):
+    if item is None:
+        return None
+    result = {key: item[key] for key in ("name", "uri", "id") if key in item}
+    if item.get("artists"):
+        result["artists"] = [artist["name"] for artist in item["artists"]]
+    return result
+
+
+def run(args):
+    if args.command == "login":
+        return login(args.client_id)
+    token = access_token()
+    if args.command == "list":
+        return [describe(playlist) for playlist in pages("/me/playlists", token)]
+    if args.command == "search":
+        query = urlencode({"q": args.query, "type": "track", "limit": 10})
+        found = request("GET", f"{API}/search?{query}", token=token)
+        return [describe(track) for track in found["tracks"]["items"]]
+    path = f"/playlists/{args.playlist}"
+    if args.command == "show":
+        return [describe(row.get("item", row.get("track"))) for row in pages(path + "/items", token)]
+    if args.command == "rename":
+        request("PUT", API + path, body={"name": args.name}, token=token)
+        return {"playlist": args.playlist, "name": args.name}
+    if args.command == "add":
+        body = {"uris": args.items}
+        if args.position is not None:
+            body["position"] = args.position
+        method = "POST"
+    else:
+        body = {"items": [{"uri": uri} for uri in dict.fromkeys(args.items)]}
+        method = "DELETE"
+    result = request(method, API + path + "/items", body=body, token=token)
+    if not isinstance(result, dict) or not result.get("snapshot_id"):
+        raise SpotifyError("Spotify omitted the snapshot ID. Check the playlist before retrying.")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    auth = commands.add_parser("login", help="authorize with a Spotify developer app")
+    auth.add_argument("client_id")
+    commands.add_parser("list", help="list your playlists")
+    search = commands.add_parser("search", help="find Spotify track URIs")
+    search.add_argument("query")
+    show = commands.add_parser("show", help="list a playlist's items in order")
+    show.add_argument("playlist", type=playlist_id)
+    rename = commands.add_parser("rename", help="rename a playlist")
+    rename.add_argument("playlist", type=playlist_id)
+    rename.add_argument("name")
+    add = commands.add_parser("add", help="add tracks or episodes")
+    add.add_argument("playlist", type=playlist_id)
+    add.add_argument("items", metavar="ITEM", nargs="+", type=item_uri)
+    add.add_argument("--position", type=nonnegative, help="zero-based insertion point")
+    remove = commands.add_parser("remove", help="remove all occurrences of the given item URIs")
+    remove.add_argument("playlist", type=playlist_id)
+    remove.add_argument("items", metavar="ITEM", nargs="+", type=item_uri)
+    args = parser.parse_args()
+    if len(getattr(args, "items", [])) > 100:
+        parser.error("Spotify accepts at most 100 items per request")
+    try:
+        print(json.dumps(run(args)))
+    except SpotifyError as error:
+        parser.exit(1, f"{error}\n")
+    except (KeyError, TypeError, ValueError):
+        parser.exit(1, "Unexpected Spotify response or invalid local credentials.\n")
+    except OSError as error:
+        parser.exit(1, f"Local I/O failed: {error.strerror}\n")
+    except KeyboardInterrupt:
+        parser.exit(130, "Interrupted.\n")
+
+
+if __name__ == "__main__":
+    main()
